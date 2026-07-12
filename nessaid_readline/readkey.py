@@ -27,6 +27,17 @@ if sys.platform.startswith("linux") or sys.platform == "darwin":
     import termios # pylint: disable=import-error
     import fcntl # pylint: disable=import-error
 
+    _ESC = 0x1B
+    _CSI = 0x5B  # '['
+    _SS3 = 0x4F  # 'O'
+    _DEL = 0x7F
+    _BACKSPACE_CTRL_H = 0x08
+
+    _ESCAPE_WAIT = 0.1   # seconds to wait for the next byte of an escape/CSI sequence
+    _RUNE_WAIT = 0.05    # seconds to wait for the next byte of a UTF-8 sequence
+
+    def _is_csi_terminator(b):
+        return 0x41 <= b <= 0x5A or b == 0x7E  # 'A'-'Z' or '~'
 
     def _setup_tty(stdin):
         old_settings = None
@@ -44,118 +55,131 @@ if sys.platform.startswith("linux") or sys.platform == "darwin":
         except Exception:
             pass
 
-    def _sequence_from_input_data(chars, single_char=False):
-        sequence = []
-        while chars:
-            if single_char is True and sequence:
-                return sequence
+    class _RawByteReader:
+        """
+        Reads single raw bytes off a non-blocking fd, with select()-based
+        waits. This lets escape and UTF-8 sequences be assembled one byte
+        at a time -- the same way the reference Go implementation does --
+        instead of decoding whatever the text layer happened to have
+        buffered up already, which is what let bytes belonging to the next
+        keypress get silently discarded.
+        """
 
-            c1 = chars[0]
-            chars = chars[1:]
-            if ord(c1) != 0x1B:
-                sequence.append(c1)
-                continue
+        def __init__(self, fd):
+            self._fd = fd
 
-            if not chars:
-                sequence.append(c1)
-                break
-
-            c2 = chars[0]
-            chars = chars[1:]
-            if c2:
-                if ord(c2) not in [0x5B, 0x4f]:
-                    sequence.append(c1 + c2)
-                    continue
-            else:
-                sequence.append(c1)
-                break
-
-            if not chars:
-                break
-
-            c3 = chars[0]
-            chars = chars[1:]
-            if c3:
-                if ord(c3) not in [0x31, 0x32, 0x33, 0x34, 0x35, 0x36]:
-                    sequence.append(c1 + c2 + c3)
-                    continue
-            else:
-                sequence.append(c1 + c2)
-                break
-
-            if not chars:
-                break
-
-            c4 = chars[0]
-            chars = chars[1:]
-            if c4:
-                sequence.append(c1 + c2 + c3 + c4)
-                continue
-            else:
-                sequence.append(c1 + c2 + c3)
-                break
-        return sequence
-
-
-    try:
-        select.epoll # noqa
-    except AttributeError:
-
-        def _read_sequence(stdin, single_char=False):
-
-            try:
-                old_settings = _setup_tty(stdin)
-                fd = stdin.fileno()
-                fl = fcntl.fcntl(fd, fcntl.F_GETFL)
-                fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK) # pylint: disable=maybe-no-member
-
-                inputready, _, exceptready = select.select([fd], [], [])
-
-                if fd in exceptready:
+        def read_byte(self, timeout):
+            """timeout=None blocks until a byte is available. Otherwise waits
+            up to `timeout` seconds and returns None if nothing arrives."""
+            pending = timeout
+            start = time.monotonic()
+            while True:
+                r, _, x = select.select([self._fd], [], [self._fd], pending)
+                if x:
                     raise ReadKeyError("Exception in stdin FD")
+                if r:
+                    b = os.read(self._fd, 1)
+                    if not b:
+                        raise ReadKeyError("EOF on stdin")
+                    return b[0]
+                if pending is None:
+                    continue
+                elapsed = time.monotonic() - start
+                if elapsed >= pending:
+                    return None
+                pending = timeout - elapsed
 
-                if fd in inputready:
-                    chars = stdin.read()
-                    if chars:
-                        return _sequence_from_input_data(chars, single_char=single_char)
+        def byte_available(self):
+            r, _, _ = select.select([self._fd], [], [], 0)
+            return bool(r)
 
-                raise ReadKeyError("Select call returned without data")
-
-            except Exception as e:
-                raise e
-            finally:
-                fcntl.fcntl(fd, fcntl.F_SETFL, fl)
-                _restore_tty(stdin, old_settings)
-
-    else:
-
-        def _read_sequence(stdin, single_char=False):
-
+    def _read_unicode_char(reader, first_byte):
+        """Assembles one Unicode code point starting with `first_byte`,
+        waiting a short time for continuation bytes as needed. Mirrors the
+        Go reader's utf8.FullRune based loop instead of relying on Python's
+        text-mode stdin to have already decoded a possibly incomplete
+        multi-byte sequence."""
+        buf = bytes([first_byte])
+        while len(buf) < 4:
             try:
-                old_settings = _setup_tty(stdin)
-                fd = stdin.fileno()
-                fl = fcntl.fcntl(fd, fcntl.F_GETFL)
-                fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK) # pylint: disable=maybe-no-member
-                epoll = select.epoll() # pylint: disable=maybe-no-member
-                epoll.register(fd, select.EPOLLIN) # pylint: disable=maybe-no-member
+                return buf.decode("utf-8")
+            except UnicodeDecodeError as e:
+                if e.reason != "unexpected end of data":
+                    break  # genuinely malformed, don't wait for more bytes
+                b = reader.read_byte(_RUNE_WAIT)
+                if b is None:
+                    break
+                buf += bytes([b])
+        return buf.decode("utf-8", errors="replace")
 
-                while True:
-                    events = epoll.poll(10)
-                    if (fd, select.EPOLLIN) in events: # pylint: disable=maybe-no-member
-                        chars = stdin.read()
-                        if not chars:
-                            raise ReadKeyError("Epoll returned empty")
+    def _read_escape_key(reader, sequence):
+        """The initial ESC byte has already been consumed by the caller.
+        Appends exactly one resolved key to `sequence`, possibly preceded
+        by standalone ESC entries if the user pressed ESC repeatedly in a
+        row before the actual escape/CSI sequence (or the next ordinary
+        key) arrived."""
+        while True:
+            b2 = reader.read_byte(_ESCAPE_WAIT)
+            if b2 is None:
+                sequence.append(key.ESC)
+                return
+            if b2 == _ESC:
+                sequence.append(key.ESC)
+                continue
+            break
 
-                        return _sequence_from_input_data(chars, single_char=single_char)
+        if b2 not in (_CSI, _SS3):
+            # Alt+key combo -- not produced by the Go reader, but kept here
+            # since nessaid_readline.key defines ALT_* / CTRL_ALT_* keys.
+            if b2 >= 0x80:
+                sequence.append("\x1b" + _read_unicode_char(reader, b2))
+            else:
+                sequence.append("\x1b" + chr(b2))
+            return
 
-            except Exception as e:
-                raise e
-            finally:
-                epoll.unregister(fd)
-                epoll.close()
-                fcntl.fcntl(fd, fcntl.F_SETFL, fl)
-                _restore_tty(stdin, old_settings)
+        seq = bytearray((_ESC, b2))
+        while True:
+            b = reader.read_byte(_ESCAPE_WAIT)
+            if b is None:
+                break
+            seq.append(b)
+            if _is_csi_terminator(b):
+                break
+        sequence.append(seq.decode("latin-1"))
 
+    def _read_sequence(stdin, single_char=False):
+        fd = stdin.fileno()
+        old_settings = _setup_tty(stdin)
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK) # pylint: disable=maybe-no-member
+            reader = _RawByteReader(fd)
+            sequence = []
+
+            while True:
+                b = reader.read_byte(None)
+
+                if b == _ESC:
+                    _read_escape_key(reader, sequence)
+                elif b == key.CR.encode()[0]:
+                    sequence.append(key.CR)
+                elif b == key.LF.encode()[0]:
+                    sequence.append(key.LF)
+                elif b in (_DEL, _BACKSPACE_CTRL_H):
+                    sequence.append(key.BACKSPACE)
+                elif b == key.TAB.encode()[0]:
+                    sequence.append(key.TAB)
+                elif b < 0x80:
+                    sequence.append(chr(b))
+                else:
+                    sequence.append(_read_unicode_char(reader, b))
+
+                if single_char or not reader.byte_available():
+                    return sequence
+
+        finally:
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl)
+            _restore_tty(stdin, old_settings)
 
     def readkey(stdin=None):
         if not stdin:
@@ -164,7 +188,6 @@ if sys.platform.startswith("linux") or sys.platform == "darwin":
             return _read_sequence(stdin, single_char=True)[0]
         except Exception as e:
             raise e
-
 
     def readkeys(stdin=None):
         if not stdin:
@@ -197,10 +220,16 @@ elif sys.platform in ("win32", "cygwin"):
 
     def readkey(stdin=None): # noqa
         try:
-            ch = msvcrt.getch()
+            # getwch() reads a wide (UTF-16) character straight from the
+            # console input API, matching the Go driver's use of
+            # ReadConsoleInputW. getch() reads a single raw console-codepage
+            # byte instead, which corrupts any non-ASCII character and can't
+            # even be decoded as UTF-8 (it raises UnicodeDecodeError for
+            # most accented/international letters).
+            ch = msvcrt.getwch()
             a = ord(ch)
             if a == 0 or a == 224:
-                b = ord(msvcrt.getch())
+                b = ord(msvcrt.getwch())
                 x = a + (b * 256)
                 try:
                     return xlate_dict[x]
@@ -210,7 +239,7 @@ elif sys.platform in ("win32", "cygwin"):
             else:
                 if a in xlate_dict:
                     return xlate_dict[a]
-                return ch.decode()
+                return ch
         except Exception as e:
             raise e
 

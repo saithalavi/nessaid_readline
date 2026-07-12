@@ -17,13 +17,7 @@ import nessaid_readline.key as key
 import nessaid_readline.readkey as readkey
 
 if sys.platform.startswith("linux") or sys.platform == "darwin":
-
-    import os
-    import tty # noqa
-    import select # noqa
-    import termios # pylint: disable=import-error
-    import fcntl # pylint: disable=import-error
-
+    pass
 elif sys.platform in ("win32", "cygwin"):
     import msvcrt # noqa
 
@@ -842,149 +836,18 @@ class NessaidAsyncReadline():
 
     if sys.platform.startswith("linux") or sys.platform == "darwin":
 
-        def _setup_tty(self):
-            old_settings = None
-            try:
-                fd = self._stdin.fileno()
-                old_settings = termios.tcgetattr(fd) # pylint: disable=undefined-variable
-                tty.setraw(self._stdin.fileno()) # pylint: disable=undefined-variable
-            finally:
-                return old_settings
-
-        def _restore_tty(self, old_settings):
-            try:
-                fd = self._stdin.fileno()
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-            except Exception:
-                pass
-
-        def _sequence_from_input_data(self, chars, single_char=False):
-            sequence = []
-            while chars:
-                if single_char is True and sequence:
-                    return sequence
-
-                c1 = chars[0]
-                chars = chars[1:]
-                if ord(c1) != 0x1B:
-                    sequence.append(c1)
-                    continue
-
-                if not chars:
-                    sequence.append(c1)
-                    break
-
-                c2 = chars[0]
-                chars = chars[1:]
-                if c2:
-                    if ord(c2) not in [0x5B, 0x4f]:
-                        sequence.append(c1 + c2)
-                        continue
-                else:
-                    sequence.append(c1)
-                    break
-
-                if not chars:
-                    break
-
-                c3 = chars[0]
-                chars = chars[1:]
-                if c3:
-                    if ord(c3) not in [0x31, 0x32, 0x33, 0x34, 0x35, 0x36]:
-                        sequence.append(c1 + c2 + c3)
-                        continue
-                else:
-                    sequence.append(c1 + c2)
-                    break
-
-                if not chars:
-                    break
-
-                c4 = chars[0]
-                chars = chars[1:]
-                if c4:
-                    sequence.append(c1 + c2 + c3 + c4)
-                    continue
-                else:
-                    sequence.append(c1 + c2 + c3)
-                    break
-            return sequence
-
-
-        try:
-            select.epoll # noqa
-        except AttributeError:
-
-            def _read_sequence(self, single_char=False):
-
-                try:
-                    old_settings = self._setup_tty()
-                    fd = self._stdin.fileno()
-                    fl = fcntl.fcntl(fd, fcntl.F_GETFL)
-                    fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK) # pylint: disable=maybe-no-member
-
-                    while True:
-
-                        inputready, _, exceptready = select.select([fd], [], [], 1)
-
-                        if fd in exceptready:
-                            raise readkey.ReadKeyError("Exception in stdin FD")
-
-                        if fd in inputready:
-                            chars = self._stdin.read()
-                            if chars:
-                                return self._sequence_from_input_data(chars, single_char=single_char)
-                        else:
-                            continue
-
-                        raise readkey.ReadKeyError("Select call returned without data")
-
-                except Exception as e:
-                    raise e
-                finally:
-                    fcntl.fcntl(fd, fcntl.F_SETFL, fl)
-                    self._restore_tty(old_settings)
-
-        else:
-
-            def _read_sequence(self, single_char=False):
-
-                try:
-                    old_settings = self._setup_tty()
-                    fd = self._stdin.fileno()
-                    fl = fcntl.fcntl(fd, fcntl.F_GETFL)
-                    fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK) # pylint: disable=maybe-no-member
-                    epoll = select.epoll() # pylint: disable=maybe-no-member
-                    epoll.register(fd, select.EPOLLIN) # pylint: disable=maybe-no-member
-
-                    while True:
-                        events = epoll.poll(1)
-                        if (fd, select.EPOLLIN) in events: # pylint: disable=maybe-no-member
-                            chars = self._stdin.read()
-                            if not chars:
-                                raise readkey.ReadKeyError("Epoll returned empty")
-
-                            return self._sequence_from_input_data(chars, single_char=single_char)
-
-                except Exception as e:
-                    raise e
-                finally:
-                    epoll.unregister(fd)
-                    epoll.close()
-                    fcntl.fcntl(fd, fcntl.F_SETFL, fl)
-                    self._restore_tty(old_settings)
-
-
         def readkey(self):
+            # Delegates to nessaid_readline.readkey, which does the actual
+            # byte-level read and UTF-8/escape-sequence assembly. Keeping a
+            # single implementation avoids the two copies drifting apart.
             try:
-                return self._read_sequence(single_char=True)[0]
+                return readkey.readkey(self._stdin)
             except Exception as e:
                 raise e
 
-
         def readkeys(self):
             try:
-                return self._read_sequence()
+                return readkey.readkeys(self._stdin)
             except Exception as e:
                 raise e
 
@@ -996,10 +859,14 @@ class NessaidAsyncReadline():
                     self._keyboard_interrupted = False
                     raise KeyboardInterrupt
 
-                ch = msvcrt.getch()
+                # getwch() reads a wide (UTF-16) character straight from the
+                # console input API, matching the Go driver's use of
+                # ReadConsoleInputW. getch() reads a single raw console-
+                # codepage byte instead, which corrupts non-ASCII input.
+                ch = msvcrt.getwch()
                 a = ord(ch)
                 if a == 0 or a == 224:
-                    b = ord(msvcrt.getch())
+                    b = ord(msvcrt.getwch())
                     x = a + (b * 256)
                     try:
                         return xlate_dict[x]
@@ -1009,7 +876,7 @@ class NessaidAsyncReadline():
                 else:
                     if a in xlate_dict:
                         return xlate_dict[a]
-                    return ch.decode()
+                    return ch
             except Exception as e:
                 raise e
 
