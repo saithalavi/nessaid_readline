@@ -8,7 +8,6 @@
 import re
 import sys
 import time
-import string
 import asyncio
 
 from concurrent.futures import ThreadPoolExecutor
@@ -697,7 +696,7 @@ class NessaidAsyncReadline():
         return self._line_buffer
 
     def is_printable(self, ch):
-        return ch in string.printable
+        return ch.isprintable()
 
     def clear_trailing_string(self):
         trailing_buf = self._line_buffer[self._caret_pos:] if self._caret_pos else ""
